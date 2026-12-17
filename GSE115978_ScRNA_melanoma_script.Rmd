@@ -1,0 +1,2630 @@
+---
+title: Single-Cell Dissection of Immune Exclusion in Melanoma
+output: html_notebook
+---
+
+##
+
+Author: Yasmine Saied
+
+Title: Single-Cell Dissection of Immune Exclusion in Melanoma
+
+Project Summary:
+Built an scRNA-seq analysis workflow on melanoma dataset GSE115978 to characterize malignant, immune, and stromal populations; showed that immune-resistance-high malignant cells were associated with lower T-cell abundance, reduced antigen-presentation/IFN signaling, and weaker malignant–T-cell communication.
+
+scRNA-seq analysis project | R, Seurat, limma, fgsea, CellChat.
+
+
+## ---------------------------
+## 0) Load Libraries 
+
+```{r}
+
+library(readxl)
+library(Seurat)
+library(Matrix)
+library(tidyverse)
+library(scales)
+library(edgeR)
+library(limma)
+library(fgsea)
+library(msigdbr)
+library(EnhancedVolcano)
+library(pheatmap)
+library(CellChat)
+
+set.seed(123)
+```
+
+## ---------------------------
+## 1) Paths / folders
+
+```{r}
+setwd("E:/Bioinformatics_Projects/_Melanoma_Project")
+
+dir.create("Result", recursive = TRUE, showWarnings = FALSE)
+dir.create("Result/objects", recursive = TRUE, showWarnings = FALSE)
+dir.create("Result/qc_plots", recursive = TRUE, showWarnings = FALSE)
+dir.create("Result/dims", recursive = TRUE, showWarnings = FALSE)
+dir.create("Result/markers", recursive = TRUE, showWarnings = FALSE)
+dir.create("Result/downstream", recursive = TRUE, showWarnings = FALSE)
+```
+
+## ---------------------------
+## 2) Read data
+
+```{r}
+
+# counts data
+counts_raw <- read.csv(
+  "GSE115978_counts.csv",
+  header = TRUE,
+  row.names = 1,
+  check.names = FALSE
+)
+
+# meta data
+cell_annot <- read.csv(
+  "GSE115978_cell.annotations.csv",
+  header = TRUE,
+  stringsAsFactors = FALSE
+)
+
+
+## Convert counts to sparse matrix (Seurat faster)
+counts_mat <- as(as.matrix(counts_raw), "dgCMatrix")
+
+## Prepare metadata (keep annotation QC columns under different names)
+meta <- cell_annot %>%
+  rename(
+    nFeature_annot = `no.of.genes`,
+    nCount_annot   = `no.of.reads`
+  ) %>%
+  column_to_rownames("cells")
+
+##  metadata order matches matrix columns
+meta <- meta[colnames(counts_mat), , drop = FALSE]
+
+
+head(counts_raw)
+head(meta)
+```
+
+## ---------------------------
+## 3) Create Seurat object
+
+```{r}
+
+# Seurat Object
+obj <- CreateSeuratObject(
+  counts    = counts_mat,
+  meta.data = meta,
+  assay     = "RNA",
+  project   = "GSE115978"
+)
+
+## sanity checks
+stopifnot(all(colnames(obj) == rownames(obj@meta.data)))
+
+
+head(obj@assays$RNA$counts)
+head(obj@meta.data)
+```
+
+
+## ---------------------------
+##  Exploratory data analysis
+
+```{r}
+
+## Clean orig.ident names (merge case/spacing )
+obj$orig.ident_clean <- toupper(trimws(as.character(obj$orig.ident))) 
+tab1 <- sort(table(obj$orig.ident_clean)) 
+tab1
+
+
+## remove small samples (e.g., <30)
+min_cells <- 30
+keep_samples <- names(tab1)[tab1 >= min_cells]
+obj <- subset(obj, subset = orig.ident_clean %in% keep_samples)
+
+tab2 <- sort(table(obj$orig.ident_clean))
+tab2
+
+```
+
+
+
+## ---------------------------
+## 4) QC metrics: mito check + ribosomal %
+
+```{r}
+
+## Mito genes
+mt_genes <- sum(grepl("^MT-", rownames(obj)))
+message(" MT- genes detected in matrix: ", mt_genes)
+
+if (mt_genes > 0) {
+  obj[["percent.mt"]] <- PercentageFeatureSet(obj, pattern = "^MT-")
+} else {
+  obj$percent.mt <- NA_real_  
+  message("No MT- genes in the matrix.")
+}
+
+## Ribosomal genes
+ribo_genes <- grep("^RP[SL][0-9A-Z-]*$", rownames(obj), value = TRUE)
+message("Ribosomal genes matched: ", length(ribo_genes))
+
+obj[["percent.ribo"]] <- PercentageFeatureSet(obj, features = ribo_genes)
+
+```
+ 
+## ---------------------------
+## 5) BEFORE-QC plots
+
+```{r}
+
+
+## Violin Pre-QC: nFeature_RNA, nCount_RNA, percent.ribo
+p_vln_before <- VlnPlot(
+  obj,
+  features = c("nFeature_RNA", "nCount_RNA", "percent.ribo"),
+  group.by = "orig.ident_clean",
+  pt.size = 0,
+  combine = TRUE
+) + NoLegend() &
+  theme(axis.text.x = element_text(size = 5, angle = 45, hjust = 1))
+
+
+## Scatter Pre-QC: nCount_RNA vs nFeature_RNA
+p_scat1_before <- FeatureScatter(obj, feature1 = "nCount_RNA", feature2 = "nFeature_RNA", 
+                                 group.by = "orig.ident_clean") + NoLegend()
+
+
+## Scatter Pre-QC: nCount_RNA vs percent.ribo
+p_scat2_before <- FeatureScatter(obj, feature1 = "nCount_RNA", feature2 = "percent.ribo", 
+                                 group.by =  "orig.ident_clean") +  NoLegend()
+
+
+## Save Pre-QC plots
+ggsave("Result/qc_plots/01_before_vln.pdf", p_vln_before, width = 14, height = 6, device = cairo_pdf)
+ggsave("Result/qc_plots/02_before_nCount_vs_nFeature.pdf", p_scat1_before, width = 11, height = 9, device = cairo_pdf)
+ggsave("Result/qc_plots/03_before_nCount_vs_percentRibo.pdf", p_scat2_before, width = 11, height = 9, device = cairo_pdf)
+
+
+p_vln_before
+p_scat1_before
+p_scat2_before 
+```
+
+## ---------------------------
+## 6) Data-driven QC thresholds + filtering
+
+```{r}
+## ---------------------------
+## QC filtering PER SAMPLE
+## ---------------------------
+
+md <- obj[[]] %>%
+  rownames_to_column("cell")
+
+qc_by_sample <- md %>%
+  group_by(orig.ident_clean) %>%
+  summarise(
+    nFeature_low  = max(500,  floor(quantile(nFeature_RNA, 0.01,  na.rm = TRUE))),
+    nFeature_high = min(12000, ceiling(quantile(nFeature_RNA, 0.995, na.rm = TRUE))),
+    nCount_low    = max(1000, floor(quantile(nCount_RNA, 0.01,  na.rm = TRUE))),
+    nCount_high   = ceiling(quantile(nCount_RNA, 0.995, na.rm = TRUE)),
+    ribo_thr      = min(35, round(median(percent.ribo, na.rm = TRUE) +
+                                  3 * mad(percent.ribo, na.rm = TRUE), 1)),
+    .groups = "drop"
+  )
+
+md2 <- md %>%
+  left_join(qc_by_sample, by = "orig.ident_clean")
+
+keep_cells <- md2 %>%
+  filter(
+    nFeature_RNA >= nFeature_low,
+    nFeature_RNA <= nFeature_high,
+    nCount_RNA   >= nCount_low,
+    nCount_RNA   <= nCount_high,
+    percent.ribo <= ribo_thr
+  ) %>%
+  pull(cell)
+
+obj_qc <- subset(obj, cells = keep_cells)
+
+## outputs
+head(qc_by_sample)
+cat("Cells before QC:", ncol(obj), "\n")
+cat("Cells after QC :", ncol(obj_qc), "\n")
+table(obj_qc$orig.ident_clean)
+```
+
+
+```{r}
+
+```
+
+## ---------------------------
+## 7) AFTER-QC plots
+
+```{r}
+
+## Violin Post-QC: nFeature_RNA, nCount_RNA, percent.ribo
+p_vln_after <- VlnPlot(
+  obj_qc,
+  features = c("nFeature_RNA", "nCount_RNA", "percent.ribo"),
+  group.by = "orig.ident_clean",
+  pt.size = 0,
+  combine = TRUE
+) + NoLegend() &
+  theme(axis.text.x = element_text(size = 6, angle = 45, hjust = 1))
+
+
+## Scatter Post-QC: nCount_RNA vs nFeature_RNA
+p_scat1_after <- FeatureScatter(obj_qc, feature1 = "nCount_RNA", feature2 = "nFeature_RNA",
+                                group.by = "orig.ident_clean") + NoLegend()
+
+
+## Scatter Post-QC: nCount_RNA vs percent.ribo
+p_scat2_after <- FeatureScatter(obj_qc, feature1 = "nCount_RNA", feature2 = "percent.ribo", 
+                                group.by = "orig.ident_clean") +  NoLegend()
+
+ggsave("Result/qc_plots/04_after_vln.pdf", p_vln_after, width = 14, height = 6, device = cairo_pdf)
+ggsave("Result/qc_plots/05_after_nCount_vs_nFeature.pdf", p_scat1_after, width = 11, height = 9, device = cairo_pdf)
+ggsave("Result/qc_plots/06_after_nCount_vs_percentRibo.pdf", p_scat2_after, width = 11, height = 9, device = cairo_pdf)
+
+
+p_vln_after
+p_scat1_after
+p_scat2_after
+
+```
+
+
+## ---------------------------
+## Doublet Detection  # scDblFinder for Smart-seq2 plate-based method
+ we use robust approach: 
+ pool small samples into one group (scDblFinder has enough cells) + 
+ run serial (no BiocParallel crashes).
+
+```{r}
+## scDblFinder (robust for small plate-based samples)
+
+library(scDblFinder)
+library(SingleCellExperiment)
+library(BiocParallel)
+
+set.seed(1234)
+
+# Seurat -> SCE
+sce <- as.SingleCellExperiment(obj_qc)
+sce$sample <- sce$orig.ident_clean
+
+min_cells <- 100
+tab3 <- sort(table(sce$sample))
+tab3
+
+# Pool very small samples into one group
+sce$sample_dbl <- sce$sample
+sce$sample_dbl[sce$sample_dbl %in% names(tab3)[tab3 < min_cells]] <- "SMALL_POOL"
+
+# Run scDblFinder
+sce <- scDblFinder(
+  sce,
+  samples = "sample_dbl",
+  dbr = 0.01,
+  BPPARAM = SerialParam()
+)
+
+# Save results back to Seurat by cell name
+identical(colnames(obj_qc), colnames(sce))
+obj_qc$doublet_class <- as.character(sce$scDblFinder.class)
+obj_qc$doublet_score <- as.numeric(sce$scDblFinder.score)
+
+## outputs
+table(obj_qc$doublet_class)
+table(obj_qc$orig.ident_clean, obj_qc$doublet_class)
+
+
+# Doublet removal
+obj_qc_singlets <- subset(obj_qc, subset = doublet_class == "singlet")
+
+cat("Cells before:", ncol(obj_qc), "\n")
+cat("Cells after :", ncol(obj_qc_singlets), "\n")
+```
+
+```{r}
+
+```
+
+
+```{r}
+
+## Save full R session (everything in workspace) 
+dir.create("Result/session", recursive = TRUE, showWarnings = FALSE)
+
+# Save ALL in Global Environment
+save.image(file = "Result/session/workspace_all.RData")
+
+# Save key objects
+save( obj, obj_qc, obj_qc_singlets,
+  counts_raw, counts_mat, meta, cell_annot,
+  file = "Result/session/key_objects.RData")
+```
+```{r}
+## Restore later 
+load("Result/session/workspace_all.RData")
+# or
+load("Result/session/key_objects.RData")
+```
+
+
+
+## ---------------------------
+## 8) Normalize → HVG → technical genes remove → Scale → PCA
+```{r}
+## ---------------------------
+## Clean feature space before PCA
+## ---------------------------
+
+obj_map <- obj_qc_singlets
+DefaultAssay(obj_map) <- "RNA"
+
+
+## cell-cycle scoring
+cc <- Seurat::cc.genes.updated.2019
+
+obj_map <- CellCycleScoring(
+  obj_map,
+  s.features = intersect(cc$s.genes, rownames(obj_map)),
+  g2m.features = intersect(cc$g2m.genes, rownames(obj_map)),
+  set.ident = FALSE
+)
+
+## normalize + HVGs
+obj_map <- NormalizeData(obj_map)
+obj_map <- FindVariableFeatures(obj_map, nfeatures = 2000)
+
+## technical / stress genes to remove from HVGs
+ribo_genes   <- grep("^RP[SL][0-9A-Z-]*$", rownames(obj_map), value = TRUE)
+mt_genes     <- grep("^MT-|^mt-", rownames(obj_map), value = TRUE)
+stress_genes <- intersect(
+  c("FOS","FOSB","JUN","JUNB","JUND","ATF3","EGR1","EGR2","EGR3",
+    "DUSP1","DUSP2","DNAJB1","HSPA1A","HSPA1B","HSP90AA1","IER2","SOCS3"),
+  rownames(obj_map)
+)
+
+bad_hvg <- unique(c(ribo_genes, mt_genes, stress_genes))
+hvg_keep <- setdiff(VariableFeatures(obj_map), bad_hvg)
+
+VariableFeatures(obj_map) <- hvg_keep
+
+## scale with regression
+obj_map <- ScaleData(
+  obj_map,
+  features = VariableFeatures(obj_map),
+  vars.to.regress = c("percent.ribo", "S.Score", "G2M.Score")
+)
+
+##PCA
+obj_map <- RunPCA(
+  obj_map,
+  features = VariableFeatures(obj_map)
+)
+
+## outputs
+cat("HVGs kept after filtering:", length(VariableFeatures(obj_map)), "\n")
+
+
+p_elbow <-ElbowPlot(obj_map, ndims = 20)
+p_elbow
+ggsave("Result/dims/20_elbow.pdf", p_elbow, width = 8, height = 5, device = cairo_pdf)
+```
+
+
+
+## ---------------------------
+## 9.1) Neighbors → initial clustering → UMAP
+```{r}
+## ---------------------------
+## PCA / clustering / UMAP after cleaning
+## ---------------------------
+
+dims_use <- 1:10
+obj_map <- FindNeighbors(obj_map, reduction = "pca", dims = dims_use)
+obj_map <- FindClusters(obj_map, resolution = 0.3)
+
+obj_map <- RunUMAP(
+  obj_map,
+  reduction = "pca",
+  dims = dims_use,
+  seed.use = 1234,
+  n.neighbors = 50,
+  min.dist = 0.5
+)
+
+
+DimPlot(obj_map, reduction = "umap", label = TRUE)
+sort(table(Idents(obj_map)))
+
+```
+
+
+## ---------------------------
+## 9.2) Check technical effects
+```{r}
+## ---------------------------
+## Check technical effects on new map
+## ---------------------------
+
+DefaultAssay(obj_map) <- "RNA"
+Idents(obj_map) <- "seurat_clusters"
+
+# cluster sizes
+sort(table(Idents(obj_map)))
+
+# sample contribution per cluster
+table(obj_map$seurat_clusters, obj_map$orig.ident_clean)
+
+# QC by cluster
+FeaturePlot(
+  obj_map,
+  features = c(
+    "nCount_RNA", 
+    "nFeature_RNA",
+    "percent.ribo",
+    "S.Score",
+    "G2M.Score",
+    "doublet_score",
+    "FOS",
+    "JUN"
+  ),
+  ncol = 4
+)
+
+```
+
+
+## ---------------------------
+## 9.3) UMAP by clusters / UMAP by identity
+```{r}
+
+p1<- DimPlot(obj_map, group.by = "seurat_clusters", label = TRUE)
+p2<- DimPlot(obj_map, group.by = "orig.ident_clean")
+ 
+p1
+p2
+
+ggsave("Result/dims/p1umap_clusters.pdf", plot = p1, width = 8, height = 5, device = cairo_pdf)
+ggsave("Result/dims/p2umap_origident.pdf", plot = p2, width = 8, height = 5, device = cairo_pdf)
+```
+
+
+
+
+##---------------------------------
+## 10) Cell Annotation
+##----------------------------
+## 10.1) Find major Cell types
+```{r}
+
+VlnPlot(
+  obj_map,
+  features = c(
+     "CD8A","CD8B",               # CD8 T
+    "IL7R","CCR7",                # CD4 T
+    "CD79A","MS4A1",              # B / plasma
+    "NKG7","GNLY", "PRF1"),       # NK
+   ncol = 4,
+   pt.size = 0
+)
+
+
+VlnPlot(
+  obj_map,
+  features = c(
+    "CD68", "CSF1R",             # Macrophage / myeloid
+    "COL1A1","COL1A2",           # Fibroblast / CAF
+    "PECAM1","CDH5",             # Endothelial
+    "PMEL","MLANA"),             # Malignant (melanoma)
+  ncol = 4,
+   pt.size = 0
+)
+```
+
+
+##----------------------------
+## 10.2) Find All markers
+```{r}
+
+#Set identities (clusters)
+DefaultAssay(obj_map) <- "RNA"
+Idents(obj_map) <- "seurat_clusters"
+
+##Find markers: each cluster vs all
+markers_all_map <- FindAllMarkers(
+  obj_map,
+  assay = "RNA",
+  slot = "data",        # log-normalized data
+  only.pos = TRUE,
+  test.use = "wilcox",
+  min.pct = 0.25,
+  logfc.threshold = 0.25,
+  return.thresh = 0.05
+)
+
+## Add  summaries & arrange data
+markers_all_map <- markers_all_map %>%
+  group_by(cluster) %>%
+  mutate(pct_diff = pct.1 - pct.2) %>%
+  arrange(cluster, desc(avg_log2FC), desc(pct_diff), p_val_adj)
+
+## keeps top 20 markers from each cluster
+markers_top_map <- markers_all_map %>%
+  group_by(cluster) %>%
+  slice_head(n = 20) %>%
+  ungroup()
+
+markers_top_map
+
+
+## Save
+write.csv(markers_all_map, "Result/markers/markers_all_map.csv", row.names = FALSE)
+write.csv(markers_top_map, "Result/markers/markers_top_map.csv", row.names = FALSE)
+
+```
+
+
+##----------------------------
+## 10.3) cell type confirmation
+```{r}
+
+##
+DotPlot(
+  obj_map,
+  features = c(
+    "CD3D","CD3E",                   # T-cell confirmation
+    "MS4A1","CD79A",                 # B-cell confirmation
+    "LST1","TYROBP","C1QC",          # macrophage confirmation
+    "PMEL","MLANA","SOX10","TYR",    # melanoma confirmation
+    "SELE","VWF","KDR",              # endothelial confirmation
+    "COL1A1","DCN","LUM",            # fibroblast confirmation
+    "MKI67","TOP2A"                  #cycling
+    ),
+ group.by = "seurat_clusters") +
+  RotatedAxis()
+
+```
+
+
+##------------------------------
+## 10.4) Cluster annotations
+
+
+#0 — Cytotoxic CD8 T (activated/exhausted-like)
+Main markers: IFNG, PRF1, NKG7, CCL4, CCL4L1, CCL4L2, GZMH, CD8A, KLRK1, CST7, CTSW, GZMK, IL2RB, PDCD1, LAG3, CXCR6
+CD8A  ---->  CD8 T-cell identity
+IFNG, CXCR6, IL2RB, PDCD1, LAG3 ----> activated/exhausted tumor-infiltrating CD8 T cells
+PRF1, GZMH, GZMK, CCL4, NKG7, CTSW, CST7  ---->  cytotoxic effector machinery
+
+#1 — B cells (mature/memory-like)
+Main markers: CD19, MS4A1, CD79A, CD22, BANK1, PAX5, FCER2, CR2, FCRL1, FCRL2, FCRL5, HLA-DOB, VPREB3, BLK, CNR2
+CD19, MS4A1 (CD20), CD79A, CD22, PAX5 ---->  B-cell lineage markers
+BANK1, BLK, FCER2, CR2, FCRL   ---->   mature B-cell identity
+MZB1, JCHAIN, SDC1  ---->   absence of plasma-cell-defining genes
+
+#2 — Melanoma (melanocytic/differentiated)
+Main markers: TRPM1, LINC00518, BCAN, CA14, RAP1GAP, TPCN2, SCIN, SCD, VEPH1, QPCT
+PMEL, MLANA, SOX10, TYR   ---->  melanoma markers positive
+TRPM1   ---->    melanocytic differentiation
+LINC00518  ---->   melanoma-associated transcript
+
+#3 — CD4 T (TCM/naive-memory-like)
+Main markers: IL7R, CCR7, LEF1, TCF7, SELL, MAL, SATB1, CD40LG, TXK, TMIGD2, FLT3LG, TNFRSF25
+IL7R, TCF7, LEF1, SATB1, TXK    ---->   classic T-cell-associated genes
+CD40LG    ---->   CD4 helper T-cell identity
+CCR7, SELL, IL7R, TCF7, LEF1, MAL    ---->   central memory / naïve-like T-cell program
+
+#4 — Melanoma (neural-crest/Schwann-like)
+Main markers: MPZ, CDH19, ITGA7, ITGA3, RDH5, APOC2, TMEM255A, PPL
+PMEL, MLANA, SOX10, TYR    ---->  melanoma markers positive
+MPZ and CDH19     ---->    neural-crest/Schwann-like program
+
+#5 — Macrophage/TAM
+Main markers: FCN1, CD14, FCGR1A, FCGR1C, CSF1R, FOLR2, CD163, C1QA, C1QC, VSIG4, CLEC10A, MS4A4A, GPR84, LILRB4
+CD14, FCN1, FCGR1A/C, CSF1R  ---->  monocyte/macrophage lineage
+C1QA, C1QC, VSIG4, CD163, FOLR2, CLEC10A    ---->  tissue macrophage / TAM
+
+#6 — Melanoma (secretory/mesenchymal-like)
+Main markers: SAA1, TF, TFF2, TERT, SFRP1, TNFRSF11B, MUC5B, CAMP, CP, HAPLN1
+ SOX10,    ---->  melanoma markers positive
+TERT   ---->  malignant-like interpretation
+SFRP1, TNFRSF11B, HAPLN1   ---->  mesenchymal/remodeled ECM-associated state
+SAA1, TF, TFF2, MUC5B, CAMP  ---->  secretory/stress-associated program
+
+#7 — Melanoma (neural/developmental-like)
+Main markers: PNLDC1, CBLN1, SLC16A8, PI15, PEG3, CPXM1, B3GAT1, MEST, SLCO1C1
+PMEL, MLANA, SOX10, TYR   ---->  melanoma markers positive
+CBLN1, B3GAT1, SLCO1C1   ---->   neural-like/developmental features
+PEG3, MEST   ---->   developmental/imprinted programs
+
+#8 — Melanoma (rare state)
+Main markers: GJC3, BMX, ANGPTL7, CA12, EYA1, OLIG1, MAGEC2, DDIT4L
+PMEL, MLANA, SOX10, TYR   ---->  melanoma markers positive
+MAGEC2   ----> cancer/testis-associated malignant program
+EYA1, OLIG1   ----> unusual developmental-like state
+
+#9 — Melanoma (CTA-high)
+Main markers: GAGE2B, GAGE6, GAGE12D, GAGE12H, GAGE12C, GAGE12E, PAGE2B, IGF2BP1,GTSF1, MAEL
+GAGE, PAGE, SSX    ----> strong cancer-testis antigen family expression
+IGF2BP1     ----> strong malignant RNA-binding protein
+GTSF1, MAEL    ----> aberrant germline/developmental tumor programs
+
+#10 — Cycling T cells
+Main markers: MKI67, TOP2A, CCNA2, ASPM, RRM2, HMMR, ESPL1, KIF15, KIFC1, POLQ
+CD3D, CD3E    ---->  T cell lineage positive
+MKI67, TOP2A, CCNA2, ASPM, RRM2    ---->  cell-cycle / mitotic genes
+
+#11 — Melanoma (dedifferentiated/oncofetal-like)
+Main markers: GPC3, HMGA2, DLX1, DLX2, DLX5, DLX6, BARX1, ALDH1A2, TMEM100,NR2F1, CT45A5
+HMGA2     ---->   embryonic-like / dedifferentiated malignant states
+GPC3    ---->  classic oncofetal antigen
+DLX1, DLX2, DLX5, DLX6    ---->  developmental transcription factors
+NR2F1    ---->  linked to cell state plasticity 
+CT45A5     ---->  another cancer-testis-like tumor-associated signal
+
+#12 — Endothelial cells
+Main markers: CLEC14A, CDH5, VWF, CLDN5, PLVAP, ROBO4, CALCRL, TEK, KDR, ECSCR, CD34, SELE
+CDH5 (VE-cadherin), VWF, KDR (VEGFR2), TEK (TIE2)    ---->   strong canonical endothelial markers
+SELE ----> activated endothelial phenotype
+CLEC14A, PLVAP, CALCRL ----> tumor vasculature-associated endothelial identity
+
+#13 — Fibroblast/CAF
+Main markers: COL1A1, COL3A1, LUM, DCN, DPT, SFRP2, SFRP4, PI16, COMP, PODN, CDH11, PRRX2, COL5A1
+COL1A1, COL3A1, COL5A1, LUM, DCN ---->  classic fibroblast genes
+SFRP2, SFRP4, PI16, DPT, COMP ---->  matrix-remodeling fibroblast subtype
+
+```{r}
+## Set identities (cluster) 
+Idents(obj_map) <- "seurat_clusters"
+
+## Define cluster annotations (SAME order as cluster levels)
+new_ids <- c(
+  "Cytotoxic CD8 T",                            # 0
+  "B cells",                                    # 1
+  "Melanoma (differentiated)",                  # 2
+  "CD4 T",                                      # 3
+  "Melanoma (neural-crest/Schwann-like)",       # 4
+  "Macrophage/TAM",                             # 5
+  "Melanoma (secretory/mesenchymal-like)",      # 6
+  "Melanoma (neural/developmental-like)",       # 7
+  "Melanoma (rare state)",                      # 8
+  "Melanoma (CTA-high)",                        # 9
+  "Cycling T cells",                            # 10
+  "Melanoma (dedifferentiated)",                # 11
+  "Endothelial cells",                          # 12
+  "Fibroblast/CAF"                              # 13
+)
+
+## Map names to cluster levels 
+clust_levels <- levels(Idents(obj_map))
+stopifnot(length(new_ids) == length(clust_levels))
+names(new_ids) <- clust_levels
+
+## Rename identities (cluster -> cell type)
+obj_map <- RenameIdents(obj_map, new_ids)
+
+## Save as metadata column
+obj_map$celltype   <- as.character(Idents(obj_map))         # new labels
+
+
+## Plot
+p5 <- DimPlot(obj_map, group.by = "celltype", label = TRUE, repel = TRUE, label.size = 4) + NoLegend()
+
+p6 <- DimPlot(
+  obj_map,
+  group.by = "celltype",
+  label = TRUE,
+  repel = TRUE,        # repel labels
+  label.size = 3,      # bigger text
+  label.box = TRUE,    # white box behind labels
+  pt.size = 0.2       # smaller dots so text is readable
+) + NoLegend() +
+  theme_classic(base_size = 14)
+
+p5
+p6
+
+ggsave("Result/dims/p5umap_clusterannotation.pdf", plot = p5, width = 8, height = 5, device = cairo_pdf)
+ggsave("Result/dims/p6umap_clusterannotation.pdf", plot = p6, width = 8, height = 5, device = cairo_pdf)
+
+```
+
+
+```{r}
+# Save key objects
+save( obj, obj_qc, obj_qc_singlets,obj_map,
+  counts_raw, counts_mat, meta, cell_annot,
+  markers_all_map, markers_top_map,
+  file = "Result/session/key_objects.RData")
+```
+```{r}
+## Restore later 
+load("Result/session/key_objects.RData")
+```
+
+
+##-----------------------------------
+## 10.5) Module scoring (AddModuleScore) 
+```{r}
+
+
+DefaultAssay(obj_map) <- "RNA"
+
+## Core lineage/state marker lists
+marker_lists <- list(
+  Melanoma = c("TYR","PMEL","MLANA","SOX10","MITF","TRPM1","GPR143","S100B","MIA","GPNMB"),
+  Tcell    = c("CD3D","CD3E","CD2","TRBC1","TRBC2","LCK","ZAP70","ITK","IL7R","TCF7","LTB")
+)
+
+## Keep only genes present in the object
+marker_lists <- lapply(marker_lists, function(x) intersect(x, rownames(obj_map)))
+
+## Optional check
+sapply(marker_lists, length)
+
+## Add module scores
+for (nm in names(marker_lists)) {
+  if (length(marker_lists[[nm]]) >= 3) {
+    obj_map <- AddModuleScore(
+      object   = obj_map,
+      features = list(marker_lists[[nm]]),
+      name     = paste0(nm, "_Score"),
+      assay    = "RNA",
+      search   = FALSE
+    )
+    
+    old_col <- paste0(nm, "_Score1")
+    new_col <- paste0(nm, "_Score")
+    obj_map[[new_col]] <- obj_map[[old_col]][, 1]
+    obj_map[[old_col]] <- NULL
+  } else {
+    warning(paste("Too few genes present for", nm, "- score not added"))
+  }
+}
+
+## Visual check
+FeaturePlot(
+  obj_map,
+  features = c(
+    "Melanoma_Score",
+    "Tcell_Score"
+  ),
+  ncol = 3,
+  order = TRUE,
+  min.cutoff = "q05",
+  max.cutoff = "q95"
+)
+
+```
+
+
+##------------------------------------
+## 11) Call malignant cells
+```{r}
+
+DefaultAssay(obj_map) <- "RNA"
+
+## Define melanoma-labels from annotation
+melanoma_labels <- c(
+  "Melanoma (differentiated)",                  # 2
+  "Melanoma (neural-crest/Schwann-like)",       # 4
+  "Melanoma (secretory/mesenchymal-like)",      # 6
+  "Melanoma (neural/developmental-like)",       # 7
+  "Melanoma (rare state)",                      # 8
+  "Melanoma (CTA-high)",                        # 9
+  "Melanoma (dedifferentiated)"                 # 11
+)
+
+## Main malignant call: annotation-based
+obj_map$Malignant <- ifelse(obj_map$celltype %in% melanoma_labels, "Malignant", "Non-malignant")
+
+
+## non-malignant labels
+nonmal_labels <- c(
+  "Cytotoxic CD8 T",                            # 0
+  "B cells",                                    # 1
+  "CD4 T",                                      # 3
+  "Macrophage/TAM",                             # 5
+  "Cycling T cells",                            # 10
+  "Endothelial cells",                          # 12
+  "Fibroblast/CAF"                              # 13
+)
+
+## get raw PTPRC counts
+rna_counts <- GetAssayData(obj_map, assay = "RNA", layer = "counts")
+obj_map$PTPRC_counts <- if ("PTPRC" %in% rownames(rna_counts)) {
+  as.numeric(rna_counts["PTPRC", colnames(obj_map)])
+} else {
+  NA_real_
+}
+
+## strict threshold = upper tail of non-malignant melanoma-score background
+mel_thr <- quantile(
+  obj_map$Melanoma_Score[obj_map$celltype %in% nonmal_labels],
+  0.99,
+  na.rm = TRUE
+)
+
+## support only for annotated malignant cells
+obj_map$Malignant_support <- ifelse(
+  obj_map$Malignant == "Malignant" &
+    obj_map$Melanoma_Score > mel_thr &
+    (is.na(obj_map$PTPRC_counts) | obj_map$PTPRC_counts == 0),
+  "Supported",
+  "Not_supported"
+)
+
+## checks
+table(obj_map$celltype, obj_map$Malignant_support)
+table(obj_map$Malignant, obj_map$Malignant_support)
+FeaturePlot(obj_map, features = c("Melanoma_Score" ,"PTPRC"))
+```
+
+
+##--------------------------------
+## 13) T-cell infiltration per sample/tumor + define cold tumor
+```{r}
+
+## 1) Define T-cell labels from annotation
+tcell_labels <- c(
+ "Cytotoxic CD8 T",                            # 0
+  "CD4 T",                                     # 3
+  "Cycling T cells"                            # 10
+)
+
+## 2) Define broad cell groups from annotation
+obj_map$cell_group <- ifelse(
+  obj_map$celltype %in% tcell_labels, "Tcell",
+  ifelse(obj_map$Malignant == "Malignant", "Malignant", "Other")
+)
+
+## 3) Per-sample summary
+sample_summary <- obj_map[[]] %>%
+  group_by(orig.ident_clean) %>%
+  summarise(
+    n_cells = n(),
+    n_tcells = sum(cell_group == "Tcell"),
+    n_malignant = sum(cell_group == "Malignant"),
+    n_other = sum(cell_group == "Other"),
+    
+    ## Metric 1: T cells among all cells
+    tcell_fraction_all_cells = n_tcells / n_cells,
+    
+    ## Metric 2: T cells relative to malignant burden
+    tcell_to_malignant_ratio = ifelse(n_malignant > 0, n_tcells / n_malignant, NA_real_),
+    
+    .groups = "drop"
+  )
+
+## 4) Require a minimum malignant-cell count for a stable ratio
+min_malignant_cells <- 20
+
+sample_summary <- sample_summary %>%
+  mutate(
+    ratio_eligible = n_malignant >= min_malignant_cells
+  )
+
+## 5) Compute cold cutoffs
+allcell_cutoff <- quantile(
+  sample_summary$tcell_fraction_all_cells,
+  0.25,
+  na.rm = TRUE
+)
+
+ratio_cutoff <- quantile(
+  sample_summary$tcell_to_malignant_ratio[sample_summary$ratio_eligible],
+  0.25,
+  na.rm = TRUE
+)
+
+## 6) Assign per-metric cold/hot status
+sample_summary <- sample_summary %>%
+  mutate(
+    cold_status_allcell = ifelse(
+      tcell_fraction_all_cells <= allcell_cutoff,
+      "cold", "hot"
+    ),
+    
+    cold_status_ratio = case_when(
+      !ratio_eligible ~ "unresolved_low_malignant",
+      tcell_to_malignant_ratio <= ratio_cutoff ~ "cold",
+      TRUE ~ "hot"
+    )
+  )
+
+## 7) Define robust final cold_status
+##    - cold only if both metrics say cold
+##    - hot only if both metrics say hot
+##    - intermediate if discordant
+##    - unresolved if ratio cannot be assessed reliably
+sample_summary <- sample_summary %>%
+  mutate(
+    cold_status = case_when(
+      cold_status_ratio == "unresolved_low_malignant" ~ "unresolved_low_malignant",
+      cold_status_allcell == "cold" & cold_status_ratio == "cold" ~ "cold",
+      cold_status_allcell == "hot"  & cold_status_ratio == "hot"  ~ "hot",
+      TRUE ~ "intermediate"
+    )
+  )
+
+## 8) Add sample-level statuses back to each cell
+status_df <- sample_summary %>%
+  select(
+    orig.ident_clean,
+    cold_status
+  )
+
+obj_map[[]] <- obj_map[[]] %>%
+  left_join(status_df, by = "orig.ident_clean")
+
+## 9) Outputs
+cat("\nPer-sample summary (T-cell:malignant ratio):\n");print(sample_summary %>% arrange(tcell_to_malignant_ratio))
+cat("T-cell:malignant ratio cutoff (bottom quartile for eligible samples): ", round(ratio_cutoff, 4), "\n", sep = "")
+cat("\nNumber of samples by robust cold_status:\n");print(table(sample_summary$cold_status))
+cat("\nCell counts by robust cold_status:\n");print(table(obj_map$cold_status))
+DimPlot(obj_map, group.by = "cold_status")
+
+```
+
+
+```{r}
+# Save key objects
+save( obj, obj_qc, obj_qc_singlets,obj_map,
+  counts_raw, counts_mat, meta, cell_annot,
+  markers_all_map, markers_top_map, sample_summary,
+  file = "Result/session/key_objects.RData")
+```
+```{r}
+## Restore later 
+load("Result/session/key_objects.RData")
+```
+
+  
+
+##--------------------------------
+## 14) Load immune-resistance program and score malignant cells
+```{r}
+
+## Read the resistance program table
+res_program <- read_excel("TableS4A_resistanceprogram.xlsx")
+
+
+## Extract only UP genes from those rows
+prog_genes <- unique(res_program$`GENE (up)`)
+
+## Subset malignant cells
+mal <- subset(obj_map, subset = Malignant == "Malignant")
+cat("Number of malignant cells:", ncol(mal), "\n")
+
+## Keep only genes present in the malignant-cell object
+prog_genes_use <- intersect(prog_genes, rownames(mal))
+
+cat("Immune-resistance genes in file:", length(prog_genes), "\n")
+cat("Immune-resistance genes present in object:", length(prog_genes_use), "\n")
+
+
+## Score malignant cells
+mal <- AddModuleScore(
+  object = mal,
+  features = list(prog_genes_use),
+  name = "ImmRes",
+  assay = "RNA",
+  slot = "data",
+  seed = 1,
+  search = FALSE
+)
+
+## Rename score cleanly
+mal$ImmRes_Score <- mal$ImmRes1
+mal$ImmRes1 <- NULL
+
+
+## Visualize
+VlnPlot(
+  mal,
+  features = "ImmRes_Score",
+  group.by = "orig.ident_clean",
+  pt.size = 0
+)
+
+## Sample-level summary over malignant cells
+## Use both mean and median; median is more robust to outliers
+immres_by_sample <- mal[[]] %>%
+  group_by(orig.ident_clean) %>%
+  summarise(
+    n_malignant_cells_scored = n(),
+    ImmRes_mean = mean(ImmRes_Score, na.rm = TRUE),
+    ImmRes_median = median(ImmRes_Score, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+## Output
+immres_by_sample %>% arrange(desc(ImmRes_mean))
+```
+
+
+##--------------------------------
+## 15) link malignant ImmRes program to T-cell exclusion
+```{r}
+
+## 1) Join malignant program score with sample-level infiltration summary
+df_link <- inner_join(
+  immres_by_sample,
+  sample_summary %>%
+    select(
+      orig.ident_clean,
+      n_cells,
+      n_tcells,
+      n_malignant,
+      ratio_eligible,
+      tcell_fraction_all_cells,
+      tcell_to_malignant_ratio,
+      cold_status
+    ),
+  by = "orig.ident_clean"
+)
+
+## Check joined table
+df_link %>% arrange(desc(ImmRes_mean))
+df_link <- df_link[-c(26, 27), ]
+
+## 2) Main analysis:
+## immune-resistance score vs T-cell fraction among all cells
+p_allcell <- ggplot(df_link, aes(x = ImmRes_mean, y = tcell_fraction_all_cells)) +
+  geom_point(size = 2) +
+  geom_smooth(method = "lm", se = TRUE) +
+  labs(
+    x = "Malignant immune-resistance score (mean over malignant cells)",
+    y = "T-cell fraction among all cells",
+    title = "Higher malignant immune-resistance score vs T-cell abundance"
+  ) +
+  theme_classic()
+
+p_allcell
+
+ggsave("Result/downstream/ImmRes_vs_Tabundance.pdf", plot = p_allcell, width = 8, height = 5, device = cairo_pdf)
+
+## Spearman correlation
+cor_allcell <- cor.test(
+  df_link$ImmRes_mean,
+  df_link$tcell_fraction_all_cells,
+  method = "spearman",
+  exact = FALSE
+)
+
+cor_allcell
+
+```
+
+
+##------------------------------
+## 16) DE and GSEA for antigen presentation / IFN in malignant cells
+
+## 16A) Build malignant-cell pseudobulk and sample metadata
+```{r}
+
+
+## 3) Create safe sample IDs for aggregation
+mal$sample_pb <- make.names(as.character(mal$orig.ident_clean))
+
+## 4) Sample-level metadata from malignant cells
+sample_meta <- mal[[]] %>%
+  group_by(sample_pb, orig.ident_clean) %>%
+  summarise(
+    n_malignant_cells = n(),
+    ImmRes_mean = mean(ImmRes_Score, na.rm = TRUE),
+    ImmRes_median = median(ImmRes_Score, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+## 5) Keep only samples with enough malignant cells for stable pseudobulk
+sample_meta_pb <- sample_meta %>%
+  filter(n_malignant_cells >= 25) %>%
+  mutate(
+    ImmRes_mean_z = as.numeric(scale(ImmRes_mean))
+  )
+
+cat("Samples retained for malignant pseudobulk:", nrow(sample_meta_pb), "\n")
+sample_meta_pb %>% arrange(desc(ImmRes_mean))
+
+## 6) creates a pseudobulk count matrix (summing  malignant raw RNA counts per sample)
+pb_counts <- AggregateExpression(
+  mal,
+  assays = "RNA",
+  group.by = "sample_pb",
+  return.seurat = FALSE,
+  verbose = FALSE
+)$RNA
+
+## Keep only eligible samples and align order
+pb_counts <- pb_counts[, sample_meta_pb$sample_pb, drop = FALSE]
+stopifnot(identical(colnames(pb_counts), sample_meta_pb$sample_pb))
+
+dim(pb_counts)
+```
+
+
+##--------------------------------
+## 16B) Robust pseudobulk DE (continuous model)
+```{r}
+
+## Design: continuous sample-level ImmRes score
+design <- model.matrix(~ ImmRes_mean_z, data = sample_meta_pb)
+colnames(design)
+
+## edgeR + voomWithQualityWeights + limma
+dge <- DGEList(counts = pb_counts)
+
+keep <- filterByExpr(dge, design = design)
+dge <- dge[keep, , keep.lib.sizes = FALSE]
+dge <- calcNormFactors(dge)
+
+## Robust voom model
+v <- voomWithQualityWeights(dge, design = design, plot = TRUE)
+
+fit <- lmFit(v, design)
+fit <- eBayes(fit, robust = TRUE)
+
+## Full DE table for association with ImmRes
+de_immres <- topTable(
+  fit,
+  coef = "ImmRes_mean_z",
+  number = Inf,
+  sort.by = "P"
+) %>%
+  rownames_to_column("gene")
+
+head(de_immres)
+summary(decideTests(fit))
+
+## Save
+write.csv(de_immres, "Result/markers/pseudobulk_DE_ImmRes_continuous.csv", row.names = FALSE)
+```
+
+
+
+##--------------------------------
+## 16C) GSEA: IFN-gamma response + antigen presentation
+
+surface MHC-I complex: HLA-A, HLA-B, HLA-C, B2M
+peptide transport: TAP1, TAP2, TAPBP
+immunoproteasome: PSMB8, PSMB9, PSMB10
+peptide trimming: ERAP1, ERAP2
+loading/folding support: CALR, CANX
+IFN-linked regulators: STAT1, IRF1, NLRC5
+```{r}
+
+## Rank genes by moderated t-statistic from limma
+ranks <- fit$t[, "ImmRes_mean_z"]
+names(ranks) <- rownames(fit$t)
+ranks <- sort(ranks, decreasing = TRUE)
+
+## Hallmark IFN-gamma response
+msig_h <- msigdbr(species = "Homo sapiens", collection = "H") %>%
+  select(gs_name, gene_symbol)
+
+hallmark_ifng <- msig_h %>%
+  filter(gs_name == "HALLMARK_INTERFERON_GAMMA_RESPONSE") %>%
+  pull(gene_symbol) %>%
+  unique()
+
+## Curated core antigen-presentation / MHC-I set
+## genes for the exact  tumor-intrinsic MHC-I presentation
+antigen_core <- c(
+  "HLA-A","HLA-B","HLA-C","B2M",
+  "TAP1","TAP2","TAPBP","NLRC5",
+  "PSMB8","PSMB9","PSMB10",
+  "ERAP1","ERAP2","CALR","CANX",
+  "STAT1","IRF1"
+)
+
+## Keep only genes present in ranks
+pathways <- list(
+  HALLMARK_INTERFERON_GAMMA_RESPONSE = intersect(hallmark_ifng, names(ranks)),
+  ANTIGEN_PRESENTATION_MHCI_CORE = intersect(antigen_core, names(ranks))
+)
+
+sapply(pathways, length)
+
+fgsea_res <- fgsea(
+  pathways = pathways,
+  stats = ranks,
+  nperm = 5000
+) %>%
+  arrange(padj)
+
+fgsea_res
+
+saveRDS(fgsea_res, "Result/markers/fgsea_IFNG_AntigenPresentation.rds")
+```
+
+
+
+##--------------------------------
+## 16D) visualization
+
+## 16D-1) Volcano plot
+```{r}
+
+library(EnhancedVolcano)
+library(dplyr)
+
+de_immres_plot <- de_immres %>%
+  mutate(
+    label = ifelse(
+      gene %in% c("HLA-A","HLA-B","HLA-C","B2M","TAP1","TAP2","TAPBP","STAT1","IRF1","NLRC5"),
+      gene, NA
+    ),
+    adj.P.Val = ifelse(adj.P.Val == 0, .Machine$double.xmin, adj.P.Val)
+  )
+
+p_volcano <-EnhancedVolcano(
+  de_immres_plot,
+  lab = de_immres_plot$gene,
+  x = "logFC",
+  y = "adj.P.Val",
+  selectLab = na.omit(de_immres_plot$label),
+  pCutoff = 0.05,
+  FCcutoff = 0.5,
+  pointSize = 2.0,
+  labSize = 4,
+  legendLabSize = 9,
+  legendIconSize = 3,
+  colAlpha = 0.8,
+  drawConnectors = TRUE,
+  legendPosition = "right",
+  title = "DE Malignant with immune-resistance score",
+  xlab = bquote(~Log[2]~"FC per +1 SD increase in ImmRes score"),
+  ylab = bquote(~-Log[10]~"adjusted P value")
+) +
+  theme(
+    axis.title.x = element_text(size = 12),
+    axis.title.y = element_text(size = 12)
+  )+
+  theme_minimal()
+
+p_volcano
+ggsave("Result/downstream/volcano.pdf", plot = p_volcano, width = 8, height = 5, device = cairo_pdf)
+```
+
+ 
+##--------------------------------
+## 16D-2) heatmap for key HLA / IFN genes
+```{r}
+
+key_genes <- intersect(
+  c("HLA-A","HLA-B","HLA-C","B2M","TAP1","TAP2","TAPBP","NLRC5","STAT1","IRF1"),
+  rownames(v$E)
+)
+
+expr_key <- v$E[key_genes, sample_meta_pb$sample_pb, drop = FALSE]
+
+annotation_col <- sample_meta_pb %>%
+  select(sample_pb, orig.ident_clean, ImmRes_mean) %>%
+  mutate(
+    ImmRes_tertile = case_when(
+      ImmRes_mean <= quantile(ImmRes_mean, 1/3, na.rm = TRUE) ~ "Low",
+      ImmRes_mean >= quantile(ImmRes_mean, 2/3, na.rm = TRUE) ~ "High",
+      TRUE ~ "Mid"
+    )
+  ) %>%
+  as.data.frame()
+
+rownames(annotation_col) <- annotation_col$sample_pb
+annotation_col$sample_pb <- NULL
+annotation_col$orig.ident_clean <- NULL
+
+p_heatmap <- pheatmap(
+  expr_key,
+  scale = "row",
+  annotation_col = annotation_col,
+  cluster_rows = TRUE,
+  cluster_cols = TRUE,
+  show_colnames = FALSE,
+  main = " malignant expression: antigen presentation / IFN genes"
+)
+
+p_heatmap
+ggsave("Result/downstream/heatmap.pdf", plot = p_heatmap, width = 8, height = 5, device = cairo_pdf)
+
+```
+
+
+##--------------------------------
+## 16D-3) GSEA enrichment plots
+
+# left side = genes positively associated with ImmRes, right side = genes negatively associated with ImmRes
+#The green line is the running enrichment score (ES).
+# goes down when pathway genes are found mostly on the negative side
+# goes up when pathway genes are found mostly on the positive side
+### HALLMARK IFN-gamma response & Antigen presentation/MHC-I enriched among genes -ve  associated with ImmRes
+```{r}
+
+p_enrichINF <- plotEnrichment(pathways$HALLMARK_INTERFERON_GAMMA_RESPONSE, ranks) +
+  labs(title = "GSEA: Hallmark IFN-gamma response vs ImmRes")
+
+p_enrichAG <- plotEnrichment(pathways$ANTIGEN_PRESENTATION_MHCI_CORE, ranks) +
+  labs(title = "GSEA: Antigen presentation/MHC-I core vs ImmRes")
+
+
+p_enrichINF + p_enrichAG
+
+ggsave("Result/downstream/enrichINF.pdf", plot = p_enrichINF, width = 8, height = 5, device = cairo_pdf)
+ggsave("Result/downstream/enrichAG.pdf", plot = p_enrichAG, width = 8, height = 5, device = cairo_pdf)
+
+```
+
+
+
+##--------------------------------
+## 17) CellChat: Malignant <-> Tcell communication
+
+## 17.1) Define ImmRes High vs Low samples
+```{r}
+
+library(CellChat)
+
+DefaultAssay(obj_map) <- "RNA"
+
+stopifnot(exists("sample_meta_pb"))
+stopifnot(all(c("orig.ident_clean", "ImmRes_mean") %in% colnames(sample_meta_pb)))
+
+sample_cc <- sample_meta_pb %>%
+  mutate(
+    ImmRes_group = case_when(
+      ImmRes_mean <= quantile(ImmRes_mean, 1/3, na.rm = TRUE) ~ "Low",
+      ImmRes_mean >= quantile(ImmRes_mean, 2/3, na.rm = TRUE) ~ "High",
+      TRUE ~ "Mid"
+    )
+  )
+
+hi_samples <- sample_cc %>%
+  filter(ImmRes_group == "High") %>%
+  pull(orig.ident_clean)
+
+lo_samples <- sample_cc %>%
+  filter(ImmRes_group == "Low") %>%
+  pull(orig.ident_clean)
+
+cat("High ImmRes samples:\n"); print(hi_samples)
+cat("Low ImmRes samples:\n"); print(lo_samples)
+
+```
+
+
+## -----------------------------------
+## 17.2) Keep only Malignant + T cells
+```{r}
+
+tcell_labels <- c(
+  "Cytotoxic CD8 T",
+  "CD4 T",
+  "Cycling T cells"
+)
+
+prepare_cc_subset <- function(seu, sample_ids, tcell_labels, condition_name) {
+  md <- seu[[]]
+
+  keep_cells <- rownames(md)[
+    md$orig.ident_clean %in% sample_ids &
+      (md$Malignant == "Malignant" | md$celltype %in% tcell_labels)
+  ]
+
+  seu_sub <- subset(seu, cells = keep_cells)
+
+  seu_sub$cc_group <- ifelse(seu_sub$Malignant == "Malignant", "Malignant", "Tcell")
+  seu_sub$cc_condition <- condition_name
+
+  return(seu_sub)
+}
+
+seu_hi <- prepare_cc_subset(obj_map, hi_samples, tcell_labels, "High")
+seu_lo <- prepare_cc_subset(obj_map, lo_samples, tcell_labels, "Low")
+
+cat("Cells in High subset :\n"); print(table(seu_hi$cc_group))
+cat("Cells in Low subset :\n"); print(table(seu_lo$cc_group))
+
+```
+
+
+##----------------------------------------
+## 17.3) Downsample to match cell numbers between High and Low groups _ key Robustness step
+
+What this step does:
+High ImmRes and Low ImmRes subsets may originally contain different numbers of cells.
+If one condition has many more cells, CellChat may detect stronger or more numerous interactions just because it had more cells, not because biology is truly different.
+
+So this step:
+_counts how many Malignant and T cells are present in each condition
+_finds the minimum shared number between High and Low for each cell group
+_randomly keeps only that matched number of cells from each condition
+
+This makes the comparison between High vs Low ImmRes more fair.
+```{r}
+
+set.seed(123)
+downsample_by_group <- function(seu, group_col, target_n_named) {
+  md <- seu[[]]
+
+  keep_cells <- unlist(lapply(names(target_n_named), function(g) {
+    cells_g <- rownames(md)[md[[group_col]] == g]
+    sample(cells_g, size = min(length(cells_g), target_n_named[g]), replace = FALSE)
+  }))
+
+  subset(seu, cells = keep_cells)
+}
+
+count_hi <- table(seu_hi$cc_group)
+count_lo <- table(seu_lo$cc_group)
+
+common_groups <- intersect(names(count_hi), names(count_lo))
+target_n <- sapply(common_groups, function(g) min(count_hi[g], count_lo[g], 1500))
+
+cat("Matched target cell counts per group:\n"); print(target_n)
+
+if (any(target_n < 50)) {
+  stop("Too few cells in one or more groups after matching. Consider using more samples or relaxing the design.")
+}
+
+seu_hi_ds <- downsample_by_group(seu_hi, "cc_group", target_n)
+seu_lo_ds <- downsample_by_group(seu_lo, "cc_group", target_n)
+
+cat("Downsampled High counts:\n"); print(table(seu_hi_ds$cc_group))
+cat("Downsampled Low counts:\n"); print(table(seu_lo_ds$cc_group))
+
+```
+
+
+##----------------------------------------
+## 17.4) Build CellChat objects
+
+#createCellChat(...)
+Builds the CellChat object from the expression matrix and metadata.
+
+#cc@DB <- db_use
+Assigns the ligand–receptor database to use.
+Here we chose:
+subsetDB(CellChatDB.human, search = "Secreted Signaling")
+
+#subsetData(cc)
+Keeps only genes relevant to known ligand–receptor interactions in the database.
+
+#identifyOverExpressedGenes(cc)
+Finds genes that are relatively highly expressed in each group.
+
+#identifyOverExpressedInteractions(cc)
+Finds ligand–receptor pairs likely to be active based on those expressed genes.
+
+#computeCommunProb(...)
+Estimates the probability/strength of communication between groups based on ligand expression in one group and receptor expression in the other.
+
+#filterCommunication(cc, min.cells = 20)
+Removes results from groups with too few cells.So inferred interactions are kept only if supported by enough cells.
+
+#computeCommunProbPathway(cc)
+Summarizes ligand–receptor interactions into signaling pathways.
+
+#aggregateNet(cc)
+Builds the final summarized communication network, which you can later visualize
+
+```{r}
+
+make_cellchat <- function(seu_sub, db_use) {
+  data_input <- GetAssayData(seu_sub, assay = "RNA", layer = "data")
+
+  meta <- data.frame(
+    labels = seu_sub$cc_group,
+    sample = seu_sub$orig.ident_clean,
+    row.names = colnames(seu_sub)
+  )
+
+  cc <- createCellChat(
+    object = data_input,
+    meta = meta,
+    group.by = "labels"
+  )
+
+  cc@DB <- db_use
+
+  cc <- subsetData(cc)
+  cc <- identifyOverExpressedGenes(cc)
+  cc <- identifyOverExpressedInteractions(cc)
+
+  # Use normalized signaling matrix directly
+  cc <- computeCommunProb(cc, raw.use = TRUE, population.size = FALSE)
+
+  cc <- filterCommunication(cc, min.cells = 20)
+  cc <- computeCommunProbPathway(cc)
+  cc <- aggregateNet(cc)
+
+  return(cc)
+}
+
+CellChatDB.use <- subsetDB(CellChatDB.human, search = "Secreted Signaling")
+
+cc_hi <- make_cellchat(seu_hi_ds, CellChatDB.use)
+cc_lo <- make_cellchat(seu_lo_ds, CellChatDB.use)
+
+saveRDS(cc_hi, "Result/objects/cellchat_high_ImmRes_minimal.rds")
+saveRDS(cc_lo, "Result/objects/cellchat_low_ImmRes_minimal.rds")
+```
+
+
+##----------------------------------------
+## 17.5) Core summary: Malignant -> Tcell and Tcell -> Malignant
+```{r}
+
+flow_summary <- bind_rows(
+  data.frame(
+    condition = "Low",
+    direction = "Malignant -> Tcell",
+    count = cc_lo@net$count["Malignant", "Tcell"],
+    weight = cc_lo@net$weight["Malignant", "Tcell"]
+  ),
+  data.frame(
+    condition = "Low",
+    direction = "Tcell -> Malignant",
+    count = cc_lo@net$count["Tcell", "Malignant"],
+    weight = cc_lo@net$weight["Tcell", "Malignant"]
+  ),
+  data.frame(
+    condition = "High",
+    direction = "Malignant -> Tcell",
+    count = cc_hi@net$count["Malignant", "Tcell"],
+    weight = cc_hi@net$weight["Malignant", "Tcell"]
+  ),
+  data.frame(
+    condition = "High",
+    direction = "Tcell -> Malignant",
+    count = cc_hi@net$count["Tcell", "Malignant"],
+    weight = cc_hi@net$weight["Tcell", "Malignant"]
+  )
+)
+
+print(flow_summary)
+write.csv(flow_summary, "Result/markers/cellchat_flow_summary_minimal.csv", row.names = FALSE)
+```
+
+
+
+
+##----------------------------------------------------------
+## 17.final)  final comparison: Low vs High ImmRes
+```{r}
+dir.create("Result/downstream/cellchat_final", recursive = TRUE, showWarnings = FALSE)
+
+object.list <- list(Low = cc_lo, High = cc_hi)
+cellchat_merged <- mergeCellChat(object.list, add.names = names(object.list))
+saveRDS(cellchat_merged, "Result/downstream/cellchat_final/cellchat_merged_low_vs_high.rds")
+
+```
+
+
+##----------------------------------------
+## 1) Global comparison:  total number of interactions and total interaction strength
+```{r}
+
+p_global_count <- compareInteractions(
+  cellchat_merged,
+  group = c(1, 2),
+  measure = "count",
+  show.legend = FALSE,
+  title.name = "Total number of interactions"
+)
+
+p_global_weight <- compareInteractions(
+  cellchat_merged,
+  group = c(1, 2),
+  measure = "weight",
+  show.legend = FALSE,
+  title.name = "Total interaction strength"
+)
+
+p_global <- p_global_count + p_global_weight + plot_layout(nrow = 1)
+
+print(p_global)
+
+ggsave(
+  filename = "Result/downstream/cellchat_final/global_comparison_count_weight.pdf",
+  plot = p_global, width = 10, height = 4.5
+)
+
+```
+
+
+##----------------------------------------
+## 2) Differential network plots focused on cross-talk only
+##    (edge color: red = higher in High ImmRes, blue = lower in High ImmRes)
+```{r}
+
+pdf("Result/downstream/cellchat_final/differential_network_cross_talk_weight.pdf",
+    width = 10, height = 5)
+
+par(mfrow = c(1, 2), xpd = TRUE)
+
+netVisual_diffInteraction(
+  cellchat_merged,
+  comparison = c(1, 2),
+  measure = "weight",
+  sources.use = "Malignant",
+  targets.use = "Tcell",
+  weight.scale = TRUE,
+  remove.isolate = FALSE,
+  edge.width.max = 8,
+  title.name = "Differential strength: Malignant -> Tcell"
+)
+
+netVisual_diffInteraction(
+  cellchat_merged,
+  comparison = c(1, 2),
+  measure = "weight",
+  sources.use = "Tcell",
+  targets.use = "Malignant",
+  weight.scale = TRUE,
+  remove.isolate = FALSE,
+  edge.width.max = 8,
+  title.name = "Differential strength: Tcell -> Malignant"
+)
+
+dev.off()
+```
+
+##----------------------------------------
+## 3) Pathway-level comparison with statistics
+```{r}
+
+p_rank_mt <- rankNet(
+  cellchat_merged,
+  mode = "comparison",
+  comparison = c(1, 2),
+  measure = "weight",
+  stacked = TRUE,
+  do.stat = TRUE,
+  sources.use = "Malignant",
+  targets.use = "Tcell",
+  title = "Pathway information flow: Malignant -> Tcell",
+  font.size = 8
+)
+
+p_rank_tm <- rankNet(
+  cellchat_merged,
+  mode = "comparison",
+  comparison = c(1, 2),
+  measure = "weight",
+  stacked = TRUE,
+  do.stat = TRUE,
+  sources.use = "Tcell",
+  targets.use = "Malignant",
+  title = "Pathway information flow: Tcell -> Malignant",
+  font.size = 8
+)
+
+p_rank <- p_rank_mt + p_rank_tm + plot_layout(ncol = 1)
+
+print(p_rank)
+
+ggsave("Result/downstream/cellchat_final/rankNet_directional_pathway_comparison.pdf", p_rank, width=10, height=12)
+```
+
+##----------------------------------------
+## 4) Clean focused heatmap of top pathway-level signals using netP 
+```{r}
+
+extract_netP <- function(cc, condition, src, tgt) {
+  subsetCommunication(
+    cc,
+    slot.name = "netP",
+    sources.use = src,
+    targets.use = tgt
+  ) %>%
+    transmute(
+      condition = condition,
+      direction = paste(src, "->", tgt),
+      pathway = pathway_name,
+      prob = prob
+    )
+}
+
+path_df <- bind_rows(
+  extract_netP(cc_lo, "Low",  "Malignant", "Tcell"),
+  extract_netP(cc_hi, "High", "Malignant", "Tcell"),
+  extract_netP(cc_lo, "Low",  "Tcell", "Malignant"),
+  extract_netP(cc_hi, "High", "Tcell", "Malignant")
+) %>%
+  mutate(path_label = paste(direction, pathway, sep = " : "))
+
+top_paths <- path_df %>%
+  group_by(path_label) %>%
+  summarise(total_prob = sum(prob, na.rm = TRUE), .groups = "drop") %>%
+  arrange(desc(total_prob)) %>%
+  slice_head(n = 15)
+
+path_df_top <- path_df %>%
+  semi_join(top_paths, by = "path_label") %>%
+  select(condition, path_label, prob) %>%
+  complete(condition = c("Low", "High"), path_label = top_paths$path_label, fill = list(prob = 0))
+
+
+path_df_top$path_label <- factor(path_df_top$path_label, levels = rev(top_paths$path_label))
+
+p_heat <- ggplot(path_df_top, aes(x = condition, y = path_label, fill = prob)) +
+  geom_tile(color = "white") +
+  labs(
+    x = NULL,
+    y = NULL,
+    fill = "Pathway\nstrength",
+    title = "Top pathway-level Malignant ↔ Tcell communication"
+  ) +
+  theme_classic(base_size = 12)
+
+print(p_heat)
+
+ggsave(
+  filename = "Result/downstream/cellchat_final/top_pathway_heatmap_malignant_tcell.pdf",
+  plot = p_heat, width = 8.5, height = 7
+)
+```
+
+```{r}
+sessionInfo()
+```
+
+
+
+
+
+
+
+
+#Step 1 — Prepare CellChat input
+
+```{r}
+## =========================================================
+## CellChat subtype-level analysis
+## =========================================================
+
+library(CellChat)
+library(Seurat)
+library(tidyverse)
+library(patchwork)
+
+dir.create("Result/downstream/cellchat_subtypes", recursive = TRUE, showWarnings = FALSE)
+
+DefaultAssay(obj_map) <- "RNA"
+
+## Use your existing final cell-type annotation
+table(obj_map$celltype)
+
+## Make a CellChat label column
+obj_map$cc_celltype <- as.character(obj_map$celltype)
+
+## Optional: shorten long names for plotting
+obj_map$cc_celltype <- gsub("Melanoma \\(", "Mel_", obj_map$cc_celltype)
+obj_map$cc_celltype <- gsub("\\)", "", obj_map$cc_celltype)
+obj_map$cc_celltype <- gsub(" ", "_", obj_map$cc_celltype)
+obj_map$cc_celltype <- gsub("/", "_", obj_map$cc_celltype)
+
+table(obj_map$cc_celltype)
+```
+
+
+#Step 2 — Run CellChat once
+
+```{r}
+## Keep only groups with enough cells
+min_cells_cc <- 20
+
+cell_counts <- table(obj_map$cc_celltype)
+keep_groups <- names(cell_counts[cell_counts >= min_cells_cc])
+
+seu_cc <- subset(obj_map, subset = cc_celltype %in% keep_groups)
+
+seu_cc$cc_celltype <- factor(seu_cc$cc_celltype)
+
+## Normalize
+seu_cc <- NormalizeData(seu_cc, verbose = FALSE)
+
+## Expression matrix
+data_input <- GetAssayData(seu_cc, assay = "RNA", layer = "data")
+
+## Metadata for CellChat
+meta_cc <- data.frame(
+  labels = seu_cc$cc_celltype,
+  row.names = colnames(seu_cc)
+)
+
+## Create CellChat object
+cellchat_sub <- createCellChat(
+  object = data_input,
+  meta = meta_cc,
+  group.by = "labels"
+)
+
+## Use human secreted signaling database
+CellChatDB.use <- subsetDB(CellChatDB.human, search = "Secreted Signaling")
+cellchat_sub@DB <- CellChatDB.use
+
+## Run CellChat
+cellchat_sub <- subsetData(cellchat_sub)
+cellchat_sub <- identifyOverExpressedGenes(cellchat_sub)
+cellchat_sub <- identifyOverExpressedInteractions(cellchat_sub)
+
+cellchat_sub <- computeCommunProb(
+  cellchat_sub,
+  raw.use = TRUE,
+  population.size = FALSE
+)
+
+cellchat_sub <- filterCommunication(
+  cellchat_sub,
+  min.cells = min_cells_cc
+)
+
+cellchat_sub <- computeCommunProbPathway(cellchat_sub)
+cellchat_sub <- aggregateNet(cellchat_sub)
+
+cellchat_sub <- netAnalysis_computeCentrality(
+  cellchat_sub,
+  slot.name = "netP"
+)
+
+saveRDS(
+  cellchat_sub,
+  "Result/downstream/cellchat_subtypes/cellchat_subtypes_secreted.rds"
+)
+```
+
+
+
+
+#Step 3 — Generate only the first 3 outputs
+#3A. Circle plot
+```{r}
+
+# Create output folder if it does not exist
+outdir <- "Result/downstream/cellchat_subtypes"
+dir.create(outdir, recursive = TRUE, showWarnings = FALSE)
+
+outfile <- file.path(outdir, "global_circle_plots.pdf")
+
+# Make sure group size order matches CellChat matrix order
+mat_count  <- cellchat_sub@net$count
+mat_weight <- cellchat_sub@net$weight
+
+group_size <- table(cellchat_sub@idents)
+group_size <- as.numeric(group_size[rownames(mat_count)])
+names(group_size) <- rownames(mat_count)
+
+# Open PDF device
+
+pdf(outfile, width = 14, height = 7)
+
+par(mfrow = c(1, 2), xpd = TRUE)
+
+netVisual_circle(
+  mat_count,
+  vertex.weight = group_size,
+  weight.scale = TRUE,
+  label.edge = FALSE,
+  title.name = "Number of interactions"
+)
+
+netVisual_circle(
+  mat_weight,
+  vertex.weight = group_size,
+  weight.scale = TRUE,
+  label.edge = FALSE,
+  title.name = "Interaction strength"
+)
+
+# Close PDF device only if a plotting device is open
+if (dev.cur() > 1) {
+  dev.off()
+}
+```
+
+
+
+#3B. Incoming/outgoing scatter plot
+```{r}
+p_role <- netAnalysis_signalingRole_scatter(
+  cellchat_sub,
+  title = "Incoming vs outgoing signaling strength"
+)
+
+ggsave(
+  "Result/downstream/cellchat_subtypes/incoming_outgoing_scatter.pdf",
+  plot = p_role,
+  width = 8,
+  height = 6
+)
+
+p_role
+
+```
+
+
+#3C. Top signaling pathway table
+```{r}
+path_df <- subsetCommunication(
+  cellchat_sub,
+  slot.name = "netP"
+)
+
+top_pathways <- path_df %>%
+  group_by(pathway_name) %>%
+  summarise(
+    total_strength = sum(prob, na.rm = TRUE),
+    n_edges = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(total_strength))
+
+write.csv(
+  top_pathways,
+  "Result/downstream/cellchat_subtypes/top_pathways_ranked.csv",
+  row.names = FALSE
+)
+
+top_pathways %>% slice_head(n = 20)
+```
+
+
+
+Pathway:	Why important in your melanoma project
+MIF	       strongest pathway; likely major immune-regulatory signal
+MK	       second strongest; often linked to tumor-stroma survival/invasion signaling
+SPP1	     very important TAM/tumor/CAF immunosuppressive pathway
+GALECTIN	 relevant to T-cell suppression/exhaustion-like signaling
+
+#Step 4 — Define pathways to plot
+```{r}
+pathways_focus <- c("MIF", "MK", "SPP1", "GALECTIN")
+
+pathways_focus <- intersect(pathways_focus, cellchat_sub@netP$pathways)
+
+pathways_focus
+```
+
+
+#Step 5 — Circle plot for each selected pathway
+```{r}
+dir.create(
+  "Result/downstream/cellchat_subtypes/selected_pathway_circle",
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+for (sig in pathways_focus) {
+  
+  pdf(
+    paste0(
+      "Result/downstream/cellchat_subtypes/selected_pathway_circle/circle_",
+      sig,
+      ".pdf"
+    ),
+    width = 8,
+    height = 8
+  )
+  
+  netVisual_aggregate(
+    cellchat_sub,
+    signaling = sig,
+    layout = "circle"
+  )
+  
+  dev.off()
+}
+```
+
+
+
+#Step 6 — Incoming/outgoing scatter for selected pathways
+```{r}
+dir.create(
+  "Result/downstream/cellchat_subtypes/selected_pathway_scatter",
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+for (sig in pathways_focus) {
+  
+  p <- netAnalysis_signalingRole_scatter(
+    cellchat_sub,
+    signaling = sig,
+    title = paste0(sig, " signaling role")
+  )
+  
+  ggsave(
+    paste0(
+      "Result/downstream/cellchat_subtypes/selected_pathway_scatter/scatter_",
+      sig,
+      ".pdf"
+    ),
+    plot = p,
+    width = 7,
+    height = 6
+  )
+}
+```
+
+
+#Step 7 — Bubble plot for melanoma subtypes → T cells
+```{r}
+cell_types <- levels(cellchat_sub@idents)
+cell_types
+
+melanoma_groups <- grep("^Mel", cell_types, value = TRUE)
+
+tcell_groups <- c(
+  "Cytotoxic_CD8_T",
+  "CD4_T",
+  "Cycling_T_cells"
+)
+
+tcell_groups <- intersect(tcell_groups, cell_types)
+
+idx <- function(x) {
+  match(x, cell_types)
+}
+
+p_mel_to_t <- netVisual_bubble(
+  cellchat_sub,
+  sources.use = idx(melanoma_groups),
+  targets.use = idx(tcell_groups),
+  signaling = pathways_focus,
+  remove.isolate = FALSE,
+  angle.x = 45
+)
+
+ggsave(
+  "Result/downstream/cellchat_subtypes/bubble_melanoma_to_tcells_selected_pathways.pdf",
+  plot = p_mel_to_t,
+  width = 13,
+  height = 8
+)
+
+p_mel_to_t
+```
+
+
+
+#Step 8 — Bubble plot for TAM/CAF/Endothelial → T cells
+```{r}
+stromal_myeloid_groups <- c(
+  "Macrophage_TAM",
+  "Fibroblast_CAF",
+  "Endothelial_cells"
+)
+
+stromal_myeloid_groups <- intersect(stromal_myeloid_groups, cell_types)
+
+p_stroma_to_t <- netVisual_bubble(
+  cellchat_sub,
+  sources.use = idx(stromal_myeloid_groups),
+  targets.use = idx(tcell_groups),
+  signaling = pathways_focus,
+  remove.isolate = FALSE,
+  angle.x = 45
+)
+
+ggsave(
+  "Result/downstream/cellchat_subtypes/bubble_TAM_CAF_Endothelial_to_tcells_selected_pathways.pdf",
+  plot = p_stroma_to_t,
+  width = 13,
+  height = 7
+)
+
+p_stroma_to_t
+```
+
+
+#Step 9 — Extract top ligand-receptor pairs
+```{r}
+lr_selected <- subsetCommunication(cellchat_sub) %>%
+  filter(pathway_name %in% pathways_focus) %>%
+  arrange(pathway_name, pval, desc(prob))
+
+write.csv(
+  lr_selected,
+  "Result/downstream/cellchat_subtypes/selected_pathways_LR_pairs.csv",
+  row.names = FALSE
+)
+
+lr_selected %>%
+  group_by(pathway_name) %>%
+  slice_head(n = 10)
+```
+
+
+-----------------------------------------------
+-----------------------------------------------
+
+
+
+#Step 1 — Read your literature gene table
+```{r}
+library(readxl)
+library(dplyr)
+library(Seurat)
+library(ggplot2)
+
+res_table <- read_excel("E:/Bioinformatics_Projects/_Melanoma_Project/TableS4A_resistanceprogram.xlsx")
+
+colnames(res_table)
+```
+
+#Step 2 — Extract UP and DOWN resistance genes
+```{r}
+immres_up <- res_table %>%
+  filter(`Number of supporting evidences (up)` >= 2) %>%
+  pull(`GENE (up)`) %>%
+  na.omit() %>%
+  unique()
+
+immres_down <- res_table %>%
+  filter(`Number of supporting evidences (down)` >= 2) %>%
+  pull(`GENE (down)`) %>%
+  na.omit() %>%
+  unique()
+
+length(immres_up)
+length(immres_down)
+
+head(immres_up)
+head(immres_down)
+```
+
+#Step 3 — Subset melanoma cells only
+```{r}
+
+mel_cells <- rownames(obj_map@meta.data)[
+  grepl("^Melanoma", obj_map@meta.data$celltype)]
+
+mel <- subset(obj_map, cells = mel_cells)
+
+table(mel$celltype)
+```
+
+#Step 4 — Score UP, DOWN, and final resistance score
+```{r}
+immres_up_use <- intersect(immres_up, rownames(mel))
+immres_down_use <- intersect(immres_down, rownames(mel))
+
+length(immres_up_use)
+length(immres_down_use)
+
+mel <- AddModuleScore(
+  mel,
+  features = list(immres_up_use),
+  name = "ImmRes_UP"
+)
+
+mel <- AddModuleScore(
+  mel,
+  features = list(immres_down_use),
+  name = "ImmRes_DOWN"
+)
+
+mel$ImmRes_UP_score <- mel$ImmRes_UP1
+mel$ImmRes_DOWN_score <- mel$ImmRes_DOWN1
+
+mel$ImmRes_final_score <- mel$ImmRes_UP_score - mel$ImmRes_DOWN_score
+```
+
+#Step 5 _ violin plot of ImmRes score by melanoma subtype
+```{r}
+
+p1 <- VlnPlot(
+  mel,
+  features = "ImmRes_final_score",
+  group.by = "celltype",
+  pt.size = 0
+) +
+  theme_classic() +
+  coord_flip() +
+  labs(
+    title = "immune-resistance program across melanoma subtypes",
+    y = "Immune-resistance score",
+    x = "Melanoma subtype"
+  )
+
+p1
+
+ggsave(
+  "Result/downstream/immres_melanoma_subtypes/ImmRes_final_score_violin.pdf",
+  p1, width = 9, height = 6)
+```
+
+
+# Step 6: sample-level ranking of melanoma subtypes
+```{r}
+
+library(dplyr)
+library(ggplot2)
+
+dir.create(
+  "Result/downstream/immres_melanoma_subtypes",
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+## Extract scores from melanoma object
+score_df <- FetchData(
+  mel,
+  vars = c(
+    "celltype",
+    "orig.ident_clean",
+    "ImmRes_UP_score",
+    "ImmRes_DOWN_score",
+    "ImmRes_final_score"
+  )
+)
+
+head(score_df)
+```
+
+#Summarize by sample and melanoma subtype
+This is important because cells from the same patient/sample are not independent.
+```{r}
+
+score_sample <- score_df %>%
+  group_by(orig.ident_clean, celltype) %>%
+  summarise(
+    n_cells = n(),
+    ImmRes_UP_score = mean(ImmRes_UP_score, na.rm = TRUE),
+    ImmRes_DOWN_score = mean(ImmRes_DOWN_score, na.rm = TRUE),
+    ImmRes_final_score = mean(ImmRes_final_score, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  filter(n_cells >= 5)
+
+head(score_sample)
+```
+
+#Rank subtypes
+```{r}
+
+subtype_rank <- score_sample %>%
+  group_by(celltype) %>%
+  summarise(
+    n_samples = n(),
+    total_cells = sum(n_cells),
+    median_score = median(ImmRes_final_score, na.rm = TRUE),
+    mean_score = mean(ImmRes_final_score, na.rm = TRUE),
+    median_UP = median(ImmRes_UP_score, na.rm = TRUE),
+    median_DOWN = median(ImmRes_DOWN_score, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(median_score))
+
+subtype_rank
+
+write.csv(
+  subtype_rank,
+  "Result/downstream/immres_melanoma_subtypes/subtype_ImmRes_ranking.csv",
+  row.names = FALSE)
+
+```
+
+#Plot sample-level score
+```{r}
+p_sample <- ggplot(
+  score_sample,
+  aes(
+    x = reorder(celltype, ImmRes_final_score, median),
+    y = ImmRes_final_score
+  )
+) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(
+    aes(size = n_cells),
+    width = 0.2,
+    alpha = 0.7
+  ) +
+  coord_flip() +
+  theme_classic() +
+  labs(
+    title = "Sample-level immune-resistance score across melanoma subtypes",
+    subtitle = "Each point = one sample-subtype average",
+    x = "Melanoma subtype",
+    y = "Immune-resistance score"
+  )
+
+p_sample
+
+
+ggsave(
+  "Result/downstream/immres_melanoma_subtypes/sample_level_ImmRes_score_by_subtype.pdf",
+  p_sample,  width = 9,  height = 6)
+```
+
+#UP vs DOWN scatter plot
+Which subtype has high UP resistance genes and low DOWN resistance genes?
+```{r}
+
+
+p_up_down_scatter <- ggplot(
+  subtype_rank,
+  aes(
+    x = median_DOWN,
+    y = median_UP,
+    size = total_cells,
+    label = celltype
+  )
+) +
+  geom_point(alpha = 0.8) +
+  geom_text(
+    hjust = -0.05,
+    vjust = 0.5,
+    size = 3
+  ) +
+  theme_classic() +
+  labs(
+    title = "UP versus DOWN immune-resistance scores across melanoma subtypes",
+    subtitle = "Most resistant subtypes are expected to be high-UP and low-DOWN",
+    x = "Median DOWN resistance-gene score",
+    y = "Median UP resistance-gene score",
+    size = "Total cells"
+  )
+
+p_up_down_scatter
+
+ggsave(
+  "Result/downstream/immres_melanoma_subtypes/UP_vs_DOWN_resistance_scatter.pdf",
+  p_up_down_scatter,
+  width = 9,
+  height = 6)
+```
+
+```{r}
+library(ggplot2)
+library(ggrepel)
+library(stringr)
+
+## Make shorter/wrapped labels for plotting
+subtype_rank$celltype_label <- str_wrap(subtype_rank$celltype, width = 28)
+
+p_up_down_scatter <- ggplot(
+  subtype_rank,
+  aes(
+    x = median_DOWN,
+    y = median_UP,
+    size = total_cells,
+    label = celltype_label
+  )
+) +
+  geom_point(alpha = 0.8) +
+  geom_text_repel(
+    size = 3.2,
+    max.overlaps = Inf,
+    box.padding = 0.5,
+    point.padding = 0.4,
+    segment.color = "white",
+    segment.size = 0.3,
+    force = 2,
+    min.segment.length = 0
+  ) +
+  scale_x_continuous(
+    expand = expansion(mult = c(0.15, 0.35))
+  ) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0.15, 0.15))
+  ) +
+  theme_classic() +
+  theme(
+    plot.margin = margin(10, 40, 10, 10),
+    plot.title = element_text(size = 13, face = "bold"),
+    plot.subtitle = element_text(size = 10),
+    axis.text = element_text(size = 10),
+    axis.title = element_text(size = 11)
+  ) +
+  labs(
+    title = "UP versus DOWN immune-resistance scores across melanoma subtypes",
+    subtitle = "Most resistant subtypes are  high-UP and low-DOWN",
+    x = "Median DOWN resistance-gene score",
+    y = "Median UP resistance-gene score",
+    size = "Total cells"
+  ) +
+  coord_cartesian(clip = "off")
+
+p_up_down_scatter
+
+
+ggsave(
+  "Result/downstream/immres_melanoma_subtypes/UP_vs_DOWN_resistance_scatter_fixed.pdf",
+  p_up_down_scatter,
+  width = 11,
+  height = 6.5
+)
+```
+
+
+
+
+#Step 7 _ DotPlot of resistance genes driving the score
+# Select top UP and DOWN genes from the literature table
+```{r}
+
+
+## Select top literature-supported UP genes
+up_genes_plot <- res_table %>%
+  transmute(
+    gene = `GENE (up)`,
+    evidence = `Number of supporting evidences (up)`
+  ) %>%
+  filter(!is.na(gene), !is.na(evidence)) %>%
+  filter(evidence >= 2) %>%
+  filter(gene %in% rownames(mel)) %>%
+  arrange(desc(evidence)) %>%
+  distinct(gene, .keep_all = TRUE) %>%
+  slice_head(n = 15) %>%
+  pull(gene)
+
+## Select top literature-supported DOWN genes
+down_genes_plot <- res_table %>%
+  transmute(
+    gene = `GENE (down)`,
+    evidence = `Number of supporting evidences (down)`
+  ) %>%
+  filter(!is.na(gene), !is.na(evidence)) %>%
+  filter(evidence >= 2) %>%
+  filter(gene %in% rownames(mel)) %>%
+  arrange(desc(evidence)) %>%
+  distinct(gene, .keep_all = TRUE) %>%
+  slice_head(n = 15) %>%
+  pull(gene)
+
+up_genes_plot
+down_genes_plot
+```
+
+# Make the DotPlot
+```{r}
+genes_plot <- unique(c(up_genes_plot, down_genes_plot))
+
+p_dot <- DotPlot(
+  mel,
+  features = genes_plot,
+  group.by = "celltype"
+) +
+  RotatedAxis() +
+  theme_classic() +
+  labs(
+    title = "Literature immune-resistance genes across melanoma subtypes",
+    subtitle = "UP genes followed by DOWN genes",
+    x = "Resistance genes",
+    y = "Melanoma subtype"
+  )
+
+p_dot
+
+ggsave(
+  "Result/downstream/immres_melanoma_subtypes/Resistance_gene_DotPlot_UP_DOWN.pdf",
+  p_dot, width = 14, height = 6)
+
+```
+
+
+
+
+```{r}
+## Order melanoma subtypes by resistance score
+subtype_order <- subtype_rank %>%
+  arrange(desc(median_score)) %>%
+  pull(celltype)
+
+subtype_order
+
+##########
+
+mel$celltype_ordered <- factor(
+  mel$celltype,
+  levels = rev(subtype_order)
+)
+```
+
+
+
+
+```{r}
+up_genes_plot2 <- res_table %>%
+  transmute(
+    gene = `GENE (up)`,
+    evidence = `Number of supporting evidences (up)`
+  ) %>%
+  filter(!is.na(gene), !is.na(evidence)) %>%
+  filter(evidence >= 2) %>%
+  filter(gene %in% rownames(mel)) %>%
+  arrange(desc(evidence)) %>%
+  distinct(gene, .keep_all = TRUE) %>%
+  slice_head(n = 10) %>%
+  pull(gene)
+
+down_genes_plot2 <- res_table %>%
+  transmute(
+    gene = `GENE (down)`,
+    evidence = `Number of supporting evidences (down)`
+  ) %>%
+  filter(!is.na(gene), !is.na(evidence)) %>%
+  filter(evidence >= 2) %>%
+  filter(gene %in% rownames(mel)) %>%
+  arrange(desc(evidence)) %>%
+  distinct(gene, .keep_all = TRUE) %>%
+  slice_head(n = 10) %>%
+  pull(gene)
+
+genes_plot2 <- unique(c(up_genes_plot2, down_genes_plot2))
+
+up_genes_plot2
+down_genes_plot2
+```
+
+
+```{r}
+p_dot_fixed <- DotPlot(
+  mel,
+  features = genes_plot2,
+  group.by = "celltype_ordered"
+) +
+  RotatedAxis() +
+  theme_classic() +
+  theme(
+    axis.text.x = element_text(
+      angle = 90,
+      hjust = 1,
+      vjust = 0.5,
+      size = 8
+    ),
+    axis.text.y = element_text(size = 9),
+    axis.title.x = element_text(size = 11),
+    axis.title.y = element_text(size = 11),
+    plot.title = element_text(size = 13, face = "bold"),
+    plot.subtitle = element_text(size = 10)
+  ) +
+  labs(
+    title = "immune-resistance genes across melanoma subtypes",
+    subtitle = "Subtypes ordered by immune-resistance score; UP genes followed by DOWN genes",
+    x = "Resistance genes",
+    y = "Melanoma subtype"
+  )
+
+p_dot_fixed
+
+
+ggsave(
+  "Result/downstream/immres_melanoma_subtypes/Resistance_gene_DotPlot_fixed.pdf",
+  p_dot_fixed,
+  width = 16,
+  height = 6
+)
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
