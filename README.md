@@ -27,11 +27,11 @@ This project aims to characterize malignant cell heterogeneity, identify immune-
 - Identification of potential signaling pathways contributing to tumor immune evasion.
 Together, these findings generate testable hypotheses regarding malignant cell plasticity, tumor–immune crosstalk, and non-genetic mechanisms of immunotherapy resistance.
 # 5. Tools and Packages
-Tool	        Application
-R	            Statistical and computational analysis
-Seurat v5	    Single-cell transcriptomic analysis
-scDblFinder	  Doublet detection
-Harmony	      Batch correction
-limma-voom	  Differential gene expression
-fgsea	        Gene set enrichment analysis
-CellChat	    Cell–cell communication inference
+Tool	        
+R;          
+Seurat v5;	    
+scDblFinder;	  
+Harmony;      
+limma-voom;	  
+fgsea;       
+CellChat;	    
